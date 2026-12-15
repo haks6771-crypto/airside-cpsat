@@ -202,15 +202,14 @@ def compute_candidate_coverage(cand: Dict[str, Any], st: Dict[str, Any], close_h
 
 
 # 精準對齊 airside_ui.html computePostHandoverIssues：
-# 14:00–19:30 每 15 分鐘一格（22 格，中點 mid = t + 0.125），外加早段 09:30–14:00 與夜段 19:30–22:30 錨點
+# 14:00–22:30 每 15 分鐘一格（34 格，中點 mid = t + 0.125），徹底覆蓋 19:30–22:30 晚段疊更／斷更！
 HANDOVER_15M_SLICES: List[Tuple[str, float, float]] = [
     (f"H{int(round(t * 4))}", t, t + 0.25)
-    for t in [14.0 + 0.25 * i for i in range(22)]
+    for t in [14.0 + 0.25 * i for i in range(34)]
 ]
 TIMELINE_SLOTS: List[Tuple[str, float, float]] = [
     ("AM", 9.5, 14.0),
     *HANDOVER_15M_SLICES,
-    ("PM", 19.5, 22.5),
 ]
 
 
@@ -246,9 +245,12 @@ def get_daily_timeline_needs(dem: Dict[str, Any]) -> List[Tuple[str, int, int, s
         min_need = min(en, ln) if (en > 0 and ln > 0) else max(en, ln)
         max_allow = max(en, ln)
         needs.append((f"{p}_AM", en, en, p, False))
-        for sname, _, _ in HANDOVER_15M_SLICES:
-            needs.append((f"{p}_{sname}", min_need, max_allow, p, True))
-        needs.append((f"{p}_PM", ln, ln, p, False))
+        for sname, t_s, _ in HANDOVER_15M_SLICES:
+            # 19:30 之後屬於晚市主場，嚴格以夜更需求 ln 為準；14:00–19:30 交接段以 min(en,ln)..max(en,ln) 為準
+            if t_s >= 19.5 - 1e-6:
+                needs.append((f"{p}_{sname}", ln, ln, p, True))
+            else:
+                needs.append((f"{p}_{sname}", min_need, max_allow, p, True))
     return needs
 
 
@@ -538,8 +540,8 @@ def generate_candidates_for_cell(
         else:
             early_start_use = max(early_start_std, av_s)
 
-        # 早更候選（支援 16:00 / 16:30 / 17:00 / 17:30 / 18:00 / 18:30 / 19:00 精準無縫交接，零紅黃⚠）
-        early_ends = [early_e, 16.5, 17.0, 17.5, 18.0, 18.5, 19.0] if st_type == "FT" else [early_e, 16.5, 17.0, 17.5, 18.0, 18.5, min(av_e, 19.0)]
+        # 早更候選（支援 16:00–19:30 每半小時精準無縫交接，例如 09:30-19:30 精準對接 19:30-00:30，零紅黃⚠！）
+        early_ends = [early_e, 16.5, 17.0, 17.5, 18.0, 18.5, 19.0, 19.5] if st_type == "FT" else [early_e, 16.5, 17.0, 17.5, 18.0, 18.5, 19.0, min(av_e, 19.5)]
         for ee in early_ends:
             if early_start_use < 14.0 and ee <= av_e:
                 add_work_cand(p, early_start_use, ee)
