@@ -168,32 +168,36 @@ def compute_candidate_coverage(cand: Dict[str, Any], st: Dict[str, Any], close_h
     if len(segs) == 2:
         (p1, s1, e1), (p2, s2, e2) = segs
         if p1 == "M":
-            cov["M"] = 1
+            if 12.0 - 1e-6 <= s1 <= 13.5 + 1e-6 and 20.0 - 1e-6 <= e1 <= 22.5 + 1e-6:
+                cov["M"] = 1
         elif p1 in ("B", "C", "U"):
-            if s1 < 14.0:
+            # 早更定義：朝早返 09:00–10:00；夜更定義：收工 22:30–00:30 (>= 22.5)
+            if 9.0 - 1e-6 <= s1 <= 10.0 + 1e-6:
                 cov[p1 + "E"] = 1
-            if e1 > 19.0:
+            if e1 >= 22.5 - 1e-6:
                 cov[p1 + "L"] = 1
         if p2 == "M":
-            cov["M"] = 1
+            if 12.0 - 1e-6 <= s2 <= 13.5 + 1e-6 and 20.0 - 1e-6 <= e2 <= 22.5 + 1e-6:
+                cov["M"] = 1
         elif p2 in ("B", "C", "U"):
-            if s2 < 14.0:
+            if 9.0 - 1e-6 <= s2 <= 10.0 + 1e-6:
                 cov[p2 + "E"] = 1
-            if e2 > 19.0:
+            if e2 >= 22.5 - 1e-6:
                 cov[p2 + "L"] = 1
     else:
         bp = base_post(cand.get("post"))
         if bp == "M":
-            cov["M"] = 1
+            # M 中更嚴格定義：返 12:00–13:30 至 20:00–22:30 收工
+            if 12.0 - 1e-6 <= s <= 13.5 + 1e-6 and 20.0 - 1e-6 <= e <= 22.5 + 1e-6:
+                cov["M"] = 1
         elif bp in ("B", "C", "U"):
-            covers_early = s < 14.0
-            covers_late = e > 19.0
+            # B/C/U 早更定義：朝早返 09:00–10:00；夜更定義：收工 22:30–00:30 (>= 22.5)
+            covers_early = (9.0 - 1e-6 <= s <= 10.0 + 1e-6)
+            covers_late = (e >= 22.5 - 1e-6)
             if covers_early:
                 cov[bp + "E"] = 1
             if covers_late and (not covers_early or (e - s >= 10.0)):
                 cov[bp + "L"] = 1
-            elif not covers_early and not covers_late:
-                cov[bp + "E"] = 1
     return cov
 
 
@@ -509,15 +513,23 @@ def generate_candidates_for_cell(
     for p in allowed_posts:
         bp = base_post(p)
         if bp == "M":
-            # M 補位標準 12:00-22:30，並支援 FT 9.0h M 更（12:00-21:00）控 OT
-            add_work_cand("M", mid_s, mid_e)
-            if st_type == "FT" and av_s <= mid_s + 1e-6 and av_e >= 21.0:
-                add_work_cand("M", mid_s, 21.0, extra_pen=25)
-            if av_s > mid_s or av_e < mid_e:
-                s_m = max(mid_s, av_s)
-                e_m = min(mid_e, av_e)
-                if e_m - s_m >= 6.0:
-                    add_work_cand("M", s_m, e_m, extra_pen=120)
+            # M 補位嚴格定義：返 12:00–13:30 至 20:00–22:30 收工
+            for ms, me, mpen in (
+                (12.0, 22.5, 0),
+                (12.0, 21.0, 20),
+                (12.0, 20.0, 40),
+                (12.5, 21.5, 30),
+                (13.0, 22.0, 25),
+                (13.0, 22.5, 20),
+                (13.5, 22.5, 25),
+            ):
+                if av_s <= ms + 1e-6 and av_e >= me - 1e-6:
+                    add_work_cand("M", ms, me, extra_pen=mpen)
+            # 若報更窗口喺 12:00–13:30 開工且 20:00–22:30 收工，亦精準貼合
+            s_m = max(12.0, av_s)
+            e_m = min(22.5, av_e)
+            if 12.0 - 1e-6 <= s_m <= 13.5 + 1e-6 and 20.0 - 1e-6 <= e_m <= 22.5 + 1e-6 and (e_m - s_m) >= 6.5:
+                add_work_cand("M", s_m, e_m, extra_pen=60)
             continue
 
         early_start_std = 9.25 if (bp == "C" and c_open_0915) else open_s
@@ -532,11 +544,9 @@ def generate_candidates_for_cell(
             if early_start_use < 14.0 and ee <= av_e:
                 add_work_cand(p, early_start_use, ee)
 
-        # 夜更候選（補齊所有半小時交接點，確保與早更零斷更、零疊更）
+        # 夜更候選（夜更必須收 22:30–00:30，移除 21:30 / 22:00 假夜更）
         late_starts = [15.0, 15.5, late_s, 16.5, 17.0, 17.5, 18.0] if st_type == "FT" else [late_s, 16.5, 17.0, 17.5, 18.0, 18.5, max(late_s, av_s)]
-        late_ends = [22.5, 22.0] if bp in ("B", "C") else [22.5, 23.0]
-        if bp in ("B", "C") and logic.get("bcClose2230", True):
-            late_ends.append(21.5)
+        late_ends = [22.5] if bp in ("B", "C") else [22.5, 23.0]
         for ls in late_starts:
             for le in late_ends:
                 if ls >= av_s and le <= av_e and le > 19.0:
@@ -1013,8 +1023,8 @@ def solve_roster_cpsat(req: SolveRequest) -> Dict[str, Any]:
             model.Add(sum(phase4_yellow_excess_terms) <= obj4)
         cur_solver, cur_code = s4, code4
 
-    # Phase 5：品質微調（熟手習慣、PT 預算、FT 平衡、最少轉位）
-    rem_budget = max(1.5, total_budget - (time.perf_counter() - t0))
+    # Phase 5：品質微調（熟手習慣、PT 預算、FT 平衡、最少轉位；設上限 20 秒 + 2% 容差，避免雲端 0.1 CPU 空等 200 秒）
+    rem_budget = max(1.5, min(20.0, total_budget - (time.perf_counter() - t0)))
     s5, code5, obj5 = _run_phase("Phase 5 · 熟手習慣與工時微調", phase5_quality_terms, rem_budget, cur_solver)
     if code5 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         solver, status_code = s5, code5
@@ -1232,6 +1242,21 @@ def health_check():
     }
 
 
+# 內置每日防刷保護（預設每日最多 200 次求解，確保永遠留喺免費額度內、防意外爆流量扣錢）
+_DAILY_SOLVE_COUNTER: Dict[str, int] = {}
+MAX_DAILY_SOLVES = 200
+
+
 @app.post("/solve")
 def solve_endpoint(req: SolveRequest):
+    day_key = time.strftime("%Y-%m-%d")
+    cnt = _DAILY_SOLVE_COUNTER.get(day_key, 0)
+    if cnt >= MAX_DAILY_SOLVES:
+        return {
+            "ok": False,
+            "status": "RATE_LIMITED",
+            "elapsedSec": 0.0,
+            "message": f"已達今日安全上限（{MAX_DAILY_SOLVES} 次），為防止雲端產生費用已自動暫停，聽日自動重置。",
+        }
+    _DAILY_SOLVE_COUNTER[day_key] = cnt + 1
     return solve_roster_cpsat(req)
