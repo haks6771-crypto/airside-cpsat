@@ -579,33 +579,25 @@ def generate_candidates_for_cell(
         if st_type == "PT" and av_e - av_s >= 4.0 and av_e - av_s <= 11.0:
             add_work_cand(p, av_s, av_e)
 
-        # 大時大節高峰中更（BM / CM / UM）：當日需求 > 0 時自動生成 12:00-20:00 及彈性中更候選
+        # 大時大節高峰中更（BM / CM / UM）：
+        # 若同事報更完整覆蓋規則設定嘅 postMidStart–postMidEnd（如報 AT 覆蓋 12:00-20:00），嚴格只排精準 12:00-20:00，絕不偷減成 12:00-19:00！
+        # 只有當同事報更窗口較窄時，先生成 11:00–21:30 內彈性中更作為後備。
         if bp in ("B", "C", "U") and int((day_demand or {}).get(bp + "M", 0) or 0) > 0:
             pm_s = time_to_hours(rules.get("postMidStart")) or 12.0
             pm_e = time_to_hours(rules.get("postMidEnd")) or 20.0
             if pm_e <= pm_s:
                 pm_s, pm_e = 12.0, 20.0
-            for ms, me, mpen in (
-                (pm_s, pm_e, 0),
-                (pm_s - 0.5, pm_e, 15),
-                (pm_s + 0.5, pm_e + 0.5, 15),
-                (pm_s + 1.0, pm_e + 1.0, 25),
-                (pm_s, pm_e - 1.0, 30),
-                (11.5, 19.5, 25),
-                (12.0, 21.0, 20),
-            ):
-                if 10.5 - 1e-6 <= ms <= 15.0 + 1e-6 and 18.0 - 1e-6 <= me <= 22.0 + 1e-6:
-                    if av_s <= ms + 1e-6 and av_e >= me - 1e-6:
-                        add_work_cand(p, ms, me, extra_pen=mpen)
-            # 11:00–21:30 內彈性中更窗口（4h–9.5h）
-            fx_s = max(11.0, av_s)
-            fx_e = min(21.5, av_e)
-            if (
-                10.5 - 1e-6 <= fx_s <= 15.0 + 1e-6
-                and 18.0 - 1e-6 <= fx_e <= 22.0 + 1e-6
-                and 4.0 <= (fx_e - fx_s) <= 9.5
-            ):
-                add_work_cand(p, fx_s, fx_e, extra_pen=45)
+            if av_s <= pm_s + 1e-6 and av_e >= pm_e - 1e-6:
+                add_work_cand(p, pm_s, pm_e, extra_pen=0)
+            else:
+                fx_s = max(11.0, av_s)
+                fx_e = min(21.5, av_e)
+                if (
+                    10.5 - 1e-6 <= fx_s <= 15.0 + 1e-6
+                    and 18.0 - 1e-6 <= fx_e <= 22.0 + 1e-6
+                    and 4.0 <= (fx_e - fx_s) <= 9.5
+                ):
+                    add_work_cand(p, fx_s, fx_e, extra_pen=120)
 
     # --- 跨崗位半路轉位候選（包含真實高頻 9h 轉位 B/1600U 09:30-18:30、C/1600U 09:15-18:30）---
     bcu_posts = [p for p in allowed_posts if base_post(p) in ("B", "C", "U")]
