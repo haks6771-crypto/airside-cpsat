@@ -4,7 +4,6 @@ Airside 戲院編更系統 — Google OR-Tools CP-SAT 雲端求解器
 直接對接 airside_ui.html，提供數學級全局最優排更 API。
 """
 
-import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from fastapi import FastAPI
@@ -45,8 +44,6 @@ class SolveRequest(BaseModel):
     logicFlags: Dict[str, bool] = Field(default_factory=dict)
     avoidPairs: List[List[str]] = Field(default_factory=list)
     ftCarryover: Dict[str, float] = Field(default_factory=dict)
-    prioritizeFtHours: bool = True
-    ftMaxDevHours: float = 2.0
     staffPatterns: Dict[str, Any] = Field(default_factory=dict)
     # 上週最後一日（day -1）每位員工收工鐘數，用於跨週 Day 0 防追更
     prevDayEndHours: Dict[str, float] = Field(default_factory=dict)
@@ -132,9 +129,12 @@ def get_shift_segments(cand: Dict[str, Any]) -> List[Tuple[str, float, float]]:
 
 
 def compute_candidate_coverage(cand: Dict[str, Any], st: Dict[str, Any], close_h: float) -> Dict[str, int]:
-    """精準對齊 airside_ui.html 的 computeDailyCoverage 判定邏輯"""
+    """精準對齊 airside_ui.html 的 computeDailyCoverage 判定邏輯（支援大節日 BM/CM/UM 高峰中更）"""
     cov = {
-        "BE": 0, "BL": 0, "CE": 0, "CL": 0, "UE": 0, "UL": 0, "M": 0, "CLOSING": 0,
+        "BE": 0, "BM": 0, "BL": 0,
+        "CE": 0, "CM": 0, "CL": 0,
+        "UE": 0, "UM": 0, "UL": 0,
+        "M": 0, "CLOSING": 0,
         "MGRE": 0, "MGRM": 0, "MGRL": 0, "PROJE": 0, "PROJL": 0,
     }
     if cand["status"] != "WORK":
@@ -170,23 +170,19 @@ def compute_candidate_coverage(cand: Dict[str, Any], st: Dict[str, Any], close_h
     segs = get_shift_segments(cand)
     if len(segs) == 2:
         (p1, s1, e1), (p2, s2, e2) = segs
-        if p1 == "M":
-            if 12.0 - 1e-6 <= s1 <= 13.5 + 1e-6 and 20.0 - 1e-6 <= e1 <= 22.5 + 1e-6:
-                cov["M"] = 1
-        elif p1 in ("B", "C", "U"):
-            # 早更定義：朝早返 09:00–10:00；夜更定義：收工 22:30–00:30 (>= 22.5)
-            if 9.0 - 1e-6 <= s1 <= 10.0 + 1e-6:
-                cov[p1 + "E"] = 1
-            if e1 >= 22.5 - 1e-6:
-                cov[p1 + "L"] = 1
-        if p2 == "M":
-            if 12.0 - 1e-6 <= s2 <= 13.5 + 1e-6 and 20.0 - 1e-6 <= e2 <= 22.5 + 1e-6:
-                cov["M"] = 1
-        elif p2 in ("B", "C", "U"):
-            if 9.0 - 1e-6 <= s2 <= 10.0 + 1e-6:
-                cov[p2 + "E"] = 1
-            if e2 >= 22.5 - 1e-6:
-                cov[p2 + "L"] = 1
+        for px, sx, ex in ((p1, s1, e1), (p2, s2, e2)):
+            if px == "M":
+                if 12.0 - 1e-6 <= sx <= 13.5 + 1e-6 and 20.0 - 1e-6 <= ex <= 22.5 + 1e-6:
+                    cov["M"] = 1
+            elif px in ("B", "C", "U"):
+                is_e = (9.0 - 1e-6 <= sx <= 10.0 + 1e-6)
+                is_l = (ex >= 22.5 - 1e-6)
+                if is_e:
+                    cov[px + "E"] = 1
+                if is_l:
+                    cov[px + "L"] = 1
+                if (not is_e) and (not is_l) and (10.5 - 1e-6 <= sx <= 15.0 + 1e-6) and (18.0 - 1e-6 <= ex <= 22.0 + 1e-6):
+                    cov[px + "M"] = 1
     else:
         bp = base_post(cand.get("post"))
         if bp == "M":
@@ -194,13 +190,15 @@ def compute_candidate_coverage(cand: Dict[str, Any], st: Dict[str, Any], close_h
             if 12.0 - 1e-6 <= s <= 13.5 + 1e-6 and 20.0 - 1e-6 <= e <= 22.5 + 1e-6:
                 cov["M"] = 1
         elif bp in ("B", "C", "U"):
-            # B/C/U 早更定義：朝早返 09:00–10:00；夜更定義：收工 22:30–00:30 (>= 22.5)
+            # B/C/U 早更：朝早返 09:00–10:00；夜更：收工 22:30–00:30 (>= 22.5)；高峰中更 (BM/CM/UM)：非早非夜且 10:30–15:00 開、18:00–22:00 收
             covers_early = (9.0 - 1e-6 <= s <= 10.0 + 1e-6)
             covers_late = (e >= 22.5 - 1e-6)
             if covers_early:
                 cov[bp + "E"] = 1
             if covers_late and (not covers_early or (e - s >= 10.0)):
                 cov[bp + "L"] = 1
+            if (not covers_early) and (not covers_late) and (10.5 - 1e-6 <= s <= 15.0 + 1e-6) and (18.0 - 1e-6 <= e <= 22.0 + 1e-6):
+                cov[bp + "M"] = 1
     return cov
 
 
@@ -236,25 +234,43 @@ def compute_timeline_coverage(cand: Dict[str, Any], st: Dict[str, Any]) -> Dict[
     return out
 
 
-def get_daily_timeline_needs(dem: Dict[str, Any]) -> List[Tuple[str, int, int, str, bool]]:
-    """回傳 (tl_key, min_needed, max_allowed, post_code, is_handover_15m)"""
+def get_daily_timeline_needs(dem: Dict[str, Any], post_mid_start: float = 12.0, post_mid_end: float = 20.0) -> List[Tuple[str, int, int, str, bool]]:
+    """回傳 (tl_key, min_needed, max_allowed, post_code, is_handover_15m)；大節日 BM/CM/UM 於 postMidStart..postMidEnd 豁免防疊更上限"""
     needs: List[Tuple[str, int, int, str, bool]] = []
     d = dem or {}
-    for p, ek, lk in (("B", "BE", "BL"), ("C", "CE", "CL"), ("U", "UE", "UL")):
+    for p, ek, mk, lk in (("B", "BE", "BM", "BL"), ("C", "CE", "CM", "CL"), ("U", "UE", "UM", "UL")):
         en = int(d.get(ek, 0) or 0)
+        mn = int(d.get(mk, 0) or 0)
         ln = int(d.get(lk, 0) or 0)
-        if en <= 0 and ln <= 0:
+        if en <= 0 and mn <= 0 and ln <= 0:
             continue
         min_need = min(en, ln) if (en > 0 and ln > 0) else max(en, ln)
         max_allow = max(en, ln)
-        needs.append((f"{p}_AM", en, en, p, False))
+        needs.append((f"{p}_AM", en, en + (mn if post_mid_start < 14.0 else 0), p, False))
         for sname, t_s, _ in HANDOVER_15M_SLICES:
-            # 19:30 之後屬於晚市主場，嚴格以夜更需求 ln 為準；14:00–19:30 交接段以 min(en,ln)..max(en,ln) 為準
+            mid_t = t_s + 0.125
+            mid_bonus = mn if (mn > 0 and post_mid_start <= mid_t <= post_mid_end) else 0
+            # 19:30 之後屬於晚市主場，嚴格以夜更需求 ln 為準；14:00–19:30 交接段以 min(en,ln)..max(en,ln) 為準，並加上合法中更豁免
             if t_s >= 19.5 - 1e-6:
-                needs.append((f"{p}_{sname}", ln, ln, p, True))
+                needs.append((f"{p}_{sname}", ln, ln + mid_bonus, p, True))
             else:
-                needs.append((f"{p}_{sname}", min_need, max_allow, p, True))
+                needs.append((f"{p}_{sname}", min_need, max_allow + mid_bonus, p, True))
     return needs
+
+
+def segments_conflict_bc(c1: Dict[str, Any], c2: Dict[str, Any]) -> bool:
+    """檢查兩個候選班次有冇喺 B 或 C 同崗位出現時間重疊（U 位或不同崗位不算衝突）"""
+    if c1["status"] != "WORK" or c2["status"] != "WORK":
+        return False
+    segs1 = get_shift_segments(c1)
+    segs2 = get_shift_segments(c2)
+    for p1, s1, e1 in segs1:
+        if p1 not in ("B", "C"):
+            continue
+        for p2, s2, e2 in segs2:
+            if p1 == p2 and min(e1, e2) - max(s1, s2) > 0.24:
+                return True
+    return False
 
 
 # ==================== 候選班次生成器 ====================
@@ -285,6 +301,7 @@ def generate_candidates_for_cell(
     rules: Dict[str, Any],
     logic: Dict[str, bool],
     staff_pattern: Optional[Dict[str, Any]],
+    day_demand: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """為單一 (員工, 日期) 生成精煉但高覆蓋度嘅合法候選班次清單"""
     open_s = time_to_hours(date_info.get("openStart")) or 9.5
@@ -374,6 +391,8 @@ def generate_candidates_for_cell(
     cands: List[Dict[str, Any]] = []
     early_e = time_to_hours(rules.get("earlyEnd")) or 16.0
     late_s = time_to_hours(rules.get("lateStart")) or 16.0
+    mid_s = time_to_hours(rules.get("midStart")) or 12.0
+    mid_e = time_to_hours(rules.get("midEnd")) or 22.5
     allow_tc = bool(logic.get("allowTC", rules.get("allowTC", True)))
     allow_swap = bool(logic.get("allowAutoSwap", rules.get("allowAutoSwap", True)))
     pt_min_4h = bool(logic.get("ptMin4h", True))
@@ -560,6 +579,34 @@ def generate_candidates_for_cell(
         if st_type == "PT" and av_e - av_s >= 4.0 and av_e - av_s <= 11.0:
             add_work_cand(p, av_s, av_e)
 
+        # 大時大節高峰中更（BM / CM / UM）：當日需求 > 0 時自動生成 12:00-20:00 及彈性中更候選
+        if bp in ("B", "C", "U") and int((day_demand or {}).get(bp + "M", 0) or 0) > 0:
+            pm_s = time_to_hours(rules.get("postMidStart")) or 12.0
+            pm_e = time_to_hours(rules.get("postMidEnd")) or 20.0
+            if pm_e <= pm_s:
+                pm_s, pm_e = 12.0, 20.0
+            for ms, me, mpen in (
+                (pm_s, pm_e, 0),
+                (pm_s - 0.5, pm_e, 15),
+                (pm_s + 0.5, pm_e + 0.5, 15),
+                (pm_s + 1.0, pm_e + 1.0, 25),
+                (pm_s, pm_e - 1.0, 30),
+                (11.5, 19.5, 25),
+                (12.0, 21.0, 20),
+            ):
+                if 10.5 - 1e-6 <= ms <= 15.0 + 1e-6 and 18.0 - 1e-6 <= me <= 22.0 + 1e-6:
+                    if av_s <= ms + 1e-6 and av_e >= me - 1e-6:
+                        add_work_cand(p, ms, me, extra_pen=mpen)
+            # 11:00–21:30 內彈性中更窗口（4h–9.5h）
+            fx_s = max(11.0, av_s)
+            fx_e = min(21.5, av_e)
+            if (
+                10.5 - 1e-6 <= fx_s <= 15.0 + 1e-6
+                and 18.0 - 1e-6 <= fx_e <= 22.0 + 1e-6
+                and 4.0 <= (fx_e - fx_s) <= 9.5
+            ):
+                add_work_cand(p, fx_s, fx_e, extra_pen=45)
+
     # --- 跨崗位半路轉位候選（包含真實高頻 9h 轉位 B/1600U 09:30-18:30、C/1600U 09:15-18:30）---
     bcu_posts = [p for p in allowed_posts if base_post(p) in ("B", "C", "U")]
     if allow_swap and len(bcu_posts) >= 2 and av_s <= 13.0:
@@ -642,6 +689,7 @@ def solve_roster_cpsat(req: SolveRequest) -> Dict[str, Any]:
                 rules=rules,
                 logic=logic,
                 staff_pattern=pat,
+                day_demand=demands[d] if d < len(demands) else None,
             )
             close_h = time_to_hours(dates[d].get("openEnd")) or 24.5
             vars_d = [model.NewBoolVar(f"x_{sid}_{d}_{k}") for k in range(len(cands))]
@@ -686,8 +734,10 @@ def solve_roster_cpsat(req: SolveRequest) -> Dict[str, Any]:
                             # FT 長鐘權重 120、PT 長鐘權重 100（先救 FT 長鐘，再救 PT 長鐘）
                             phase3_long_shift_terms.append(x_vars[sid][d][k] * (120 if st_type == "FT" else 100))
 
-    # 2) 每日人手需求覆蓋（避免多餘人手優先 + 15 分鐘精準無縫接更／防疊更）
-    frontline_keys = ["BE", "BL", "CE", "CL", "UE", "UL", "M", "CLOSING"]
+    # 2) 每日人手需求覆蓋（避免多餘人手優先 + 15 分鐘精準無縫接更／防疊更 + 大節日 BM/CM/UM）
+    post_mid_start = time_to_hours(rules.get("postMidStart")) or 12.0
+    post_mid_end = time_to_hours(rules.get("postMidEnd")) or 20.0
+    frontline_keys = ["BE", "BM", "BL", "CE", "CM", "CL", "UE", "UM", "UL", "M", "CLOSING"]
     for d in range(num_days):
         dem = demands[d] if d < len(demands) else {}
         for k in frontline_keys:
@@ -705,22 +755,25 @@ def solve_roster_cpsat(req: SolveRequest) -> Dict[str, Any]:
             excess = model.NewIntVar(0, 20, f"excess_{d}_{k}")
             if supply_terms:
                 model.Add(sum(supply_terms) - excess <= need)
-            w_ex = 200 if k in ("UE", "UL") else (150 if k == "CLOSING" else 300)
+            w_ex = 200 if k in ("UE", "UM", "UL") else (150 if k == "CLOSING" else 300)
             phase4_yellow_excess_terms.append(excess * w_ex)
             if need > 0:
                 shortage = model.NewIntVar(0, need, f"short_{d}_{k}")
                 model.Add(sum(supply_terms) + shortage >= need)
-                # 嚴格詞典式層級：B (1000) > C (500) > U (200) > M (100) > 收尾 00:30 (40)
+                # 嚴格詞典式層級：B (1000/950) > C (500/480) > U (200/190) > M (100) > 收尾 00:30 (40)
                 weight = (
                     1000 if k in ("BE", "BL")
+                    else 950 if k == "BM"
                     else 500 if k in ("CE", "CL")
+                    else 480 if k == "CM"
                     else 200 if k in ("UE", "UL")
+                    else 190 if k == "UM"
                     else 100 if k == "M"
                     else 40
                 )
                 phase1_terms.append(shortage * weight)
 
-        for tl_key, tl_min, tl_max, p_code, is_ho15 in get_daily_timeline_needs(dem):
+        for tl_key, tl_min, tl_max, p_code, is_ho15 in get_daily_timeline_needs(dem, post_mid_start, post_mid_end):
             tl_terms = [
                 x_vars[st["id"]][d][idx]
                 for st in staff_list if is_frontline(st)
@@ -870,10 +923,9 @@ def solve_roster_cpsat(req: SolveRequest) -> Dict[str, Any]:
             model.Add(sum(leave_vars) + off_short >= min_off)
             phase1_terms.append(off_short * 80)
 
-        # 前線 FT 目標工時平衡：實際返工日數 * 9h - carryover（高優鎖實 ±ftMaxDevHours 紅線）
+        # 前線 FT 目標工時平衡：實際返工日數 * 9h - carryover
         if is_frontline(st) and logic.get("ftBalance54", True):
             carry_q = int(round(float((req.ftCarryover or {}).get(sid, 0) or 0) * 4))
-            max_dev_q = max(0, int(round(float(req.ftMaxDevHours if req.ftMaxDevHours is not None else 2.0) * 4)))
             actual_q = model.NewIntVar(0, 7 * 52, f"ft_q_{sid}")
             model.Add(actual_q == sum(total_q_terms))
             work_days_var = model.NewIntVar(0, 7, f"ft_wd_{sid}")
@@ -881,21 +933,10 @@ def solve_roster_cpsat(req: SolveRequest) -> Dict[str, Any]:
             diff_pos = model.NewIntVar(0, 200, f"ft_dp_{sid}")
             diff_neg = model.NewIntVar(0, 200, f"ft_dn_{sid}")
             model.Add(actual_q - (work_days_var * 36 - carry_q) == diff_pos - diff_neg)
-            over_1h = model.NewIntVar(0, 200, f"ft_o1_{sid}")
-            model.Add(over_1h >= diff_pos - 4)
-            model.Add(over_1h >= diff_neg - 4)
             over_tol = model.NewIntVar(0, 200, f"ft_ot_{sid}")
-            model.Add(over_tol >= diff_pos - max_dev_q)
-            model.Add(over_tol >= diff_neg - max_dev_q)
-            if req.prioritizeFtHours:
-                # Phase 2 即優先守住 FT ±2h 紅線，避免進入 Phase 5 時已被鎖死無位調整
-                phase2_red_warn_terms.append(over_tol * 250)
-                # Phase 4 順道收窄至 ±1h 內
-                phase4_yellow_excess_terms.append(over_1h * 60)
-                # Phase 5 盡量貼近 0h 誤差
-                phase5_quality_terms.append((diff_pos + diff_neg) * 800 + over_1h * 3500 + over_tol * 45000)
-            else:
-                phase5_quality_terms.append((diff_pos + diff_neg) * 200 + over_tol * 2500)
+            model.Add(over_tol >= diff_pos - 8)
+            model.Add(over_tol >= diff_neg - 8)
+            phase5_quality_terms.append((diff_pos + diff_neg) * 200 + over_tol * 2500)
 
     # 6) PT 每週上限（Phase 2）、總目標工時對齊、公平分攤工時與 Cut 更（Phase 3）
     pt_max_q = int(round(float(rules.get("ptMaxHours", 44) or 44) * 4))
@@ -973,7 +1014,7 @@ def solve_roster_cpsat(req: SolveRequest) -> Dict[str, Any]:
         model.Minimize(expr)
         s = cp_model.CpSolver()
         s.parameters.max_time_in_seconds = max(1.0, budget_sec)
-        s.parameters.num_search_workers = min(4, os.cpu_count() or 2)
+        s.parameters.num_search_workers = 8
         pt0 = time.perf_counter()
         code = s.Solve(model)
         pelapsed = round(time.perf_counter() - pt0, 2)
@@ -1101,8 +1142,10 @@ def solve_roster_cpsat(req: SolveRequest) -> Dict[str, Any]:
                     break
 
     fk_labels = {
-        "BE": "B 早更", "BL": "B 夜更", "CE": "C 早更", "CL": "C 夜更",
-        "UE": "U 早更", "UL": "U 夜更", "M": "M 中更", "CLOSING": "收尾 00:30",
+        "BE": "B 早更", "BM": "B 中更", "BL": "B 夜更",
+        "CE": "C 早更", "CM": "C 中更", "CL": "C 夜更",
+        "UE": "U 早更", "UM": "U 中更", "UL": "U 夜更",
+        "M": "M 補位", "CLOSING": "收尾 00:30",
     }
 
     for d in range(num_days):
@@ -1125,7 +1168,7 @@ def solve_roster_cpsat(req: SolveRequest) -> Dict[str, Any]:
                         day_tl_cov[tk] = day_tl_cov.get(tk, 0) + tv
                     break
 
-        for fk in ["BE", "BL", "CE", "CL", "UE", "UL", "M", "CLOSING"]:
+        for fk in ["BE", "BM", "BL", "CE", "CM", "CL", "UE", "UM", "UL", "M", "CLOSING"]:
             need = int(dem.get(fk, 0) or 0)
             got = day_cov[fk]
             if fk != "CLOSING":
@@ -1166,11 +1209,12 @@ def solve_roster_cpsat(req: SolveRequest) -> Dict[str, Any]:
             elif got > need:
                 excess_slots += (got - need)
 
-        # 統計當日 15 分鐘紅色 ⚠（斷更）與黃色 ⚠（疊更），合併成易讀時段顯示
+        # 統計當日 15 分鐘紅色 ⚠（斷更）與黃色 ⚠（疊更），合併成易讀時段顯示（含 BM/CM/UM 中更豁免）
         for p_code in ("B", "C", "U"):
             en = int(dem.get(p_code + "E", 0) or 0)
+            mn = int(dem.get(p_code + "M", 0) or 0)
             ln = int(dem.get(p_code + "L", 0) or 0)
-            if en <= 0 and ln <= 0:
+            if en <= 0 and mn <= 0 and ln <= 0:
                 continue
             min_n = min(en, ln) if (en > 0 and ln > 0) else max(en, ln)
             max_a = max(en, ln)
@@ -1178,9 +1222,12 @@ def solve_roster_cpsat(req: SolveRequest) -> Dict[str, Any]:
             ov_ts = []
             for sname, t_s, t_e in HANDOVER_15M_SLICES:
                 got_t = day_tl_cov.get(f"{p_code}_{sname}", 0)
-                if got_t < min_n:
+                mid_t = t_s + 0.125
+                need_t = ln if t_s >= 19.5 - 1e-6 else min_n
+                allow_t = (ln if t_s >= 19.5 - 1e-6 else max_a) + (mn if (mn > 0 and post_mid_start <= mid_t <= post_mid_end) else 0)
+                if got_t < need_t:
                     gap_ts.append((t_s, t_e))
-                elif got_t > max_a:
+                elif got_t > allow_t:
                     ov_ts.append((t_s, t_e))
             if gap_ts:
                 gap_slots += 1
@@ -1191,7 +1238,7 @@ def solve_roster_cpsat(req: SolveRequest) -> Dict[str, Any]:
                     "severity": "GAP",
                     "slot": f"{p_code}_GAP",
                     "slotLabel": f"{p_code} 位紅色⚠斷更（{rng_txt}）",
-                    "got": min(day_tl_cov.get(f"{p_code}_{sn}", 0) for sn, _, _ in HANDOVER_15M_SLICES),
+                    "got": min(day_tl_cov.get(f"{p_code}_{sn}", 0) for sn, _, _ in HANDOVER_15M_SLICES if (ts := None) or True),
                     "need": min_n,
                     "reason": f"接更斷檔：當日 {p_code} 位喺 {rng_txt} 期間人手不足 {min_n} 人，已嘗試所有報更組合仍無法銜接。",
                     "capableStaff": [],
